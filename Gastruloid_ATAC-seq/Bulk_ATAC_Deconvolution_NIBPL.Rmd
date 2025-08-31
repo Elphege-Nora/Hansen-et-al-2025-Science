@@ -1,0 +1,372 @@
+---
+title: "Deconvolution"
+author: 
+  - name: "Teun van den Brand"
+    email: "t.vd.brand@nki.nl"
+    affiliation: "Netherlands Cancer Institute"
+date: '`r format(Sys.time(), "%d/%m/%Y")`'
+output: 
+  html_document:
+    theme: united
+    highlight: pygments
+    fig_caption: yes
+    code_folding: hide
+    df_print: kable
+    toc: true
+    toc_depth: 4
+    toc_float:
+      collapsed: false
+bibliography: /DATA/users/t.vd.brand/bibliography/articles.bibtex
+---
+
+## Setup {.tabset}
+
+<!-- little HTML script to do indentation of the table of contents -->
+<script>
+    $(document).ready(function() {
+      $items = $('div#TOC li');
+      $items.each(function(idx) {
+        num_ul = $(this).parentsUntil('#TOC').length;
+        $(this).css({'text-indent': num_ul * 10, 'padding-left': 0});
+      });
+
+    });
+</script>
+
+```{css, echo = FALSE}
+div.sourceCode {
+  overflow-x: hidden;
+}
+```
+
+### Load packages
+
+```{r load_packages, results = 'hide', warning = FALSE, message = FALSE}
+library(here)
+library(ica)
+
+library(SingleCellExperiment)
+library(SummarizedExperiment)
+library(DESeq2)
+
+library(ggplot2)
+library(scales)
+library(ggh4x)
+```
+
+### Load data
+
+```{r load_data}
+bulk   <- readRDS(here("rds", "06_bulk_exp.rds"))
+single <- readRDS(here("rds", "06_LSI_experiment.rds")) 
+stats  <- readRDS(here("rds", "06_peak_statistics.rds"))
+```
+
+```{r}
+# extra <- c("/shared/dewit/oidBackUp/dot1l_t_cells/atacseq/bam/4817_4_KO1_Thymus.bam",
+#            "/DATA/projects/OSN/teun/analysis/OSN/processed_data/bam/atacseq/6569_9_1_SOX2_A8_0H_R2_TAAGGCGA-GTAAGGAG_S12.bam")
+# extra <- Rsamtools::BamFileList(setNames(extra, c("Tcells", "mESC")))
+# extra <- GenomicAlignments::summarizeOverlaps(rowRanges(bulk), reads = extra)
+```
+
+
+### Setup Aesthetics
+
+```{r setup_aes}
+mycolour <- "#000000FF" # Opaque Black
+
+theme_set(theme_gray())
+theme_update(text = element_text(colour = mycolour),
+             line = element_line(colour = mycolour),
+             aspect.ratio = 1,
+             axis.line  = element_line(colour = mycolour),
+             axis.ticks = element_line(colour = mycolour),
+             axis.text  = element_text(colour = mycolour),
+             legend.key = element_blank(),
+             panel.background = element_blank(),
+             panel.grid.major = element_line(colour = "grey95"),
+             panel.grid.minor = element_blank(),
+             plot.background  = element_blank(),
+             strip.background = element_blank(),
+             strip.text = element_text(colour = mycolour))
+
+rm(mycolour)
+```
+
+## Aim
+
+Deconvolute bulk data into estimates of population proportions.
+
+## Context
+
+### UMAP
+
+```{r}
+clustnames <- c(
+  "A" = "Neuromesodermal Progenitors",
+  "B" = "Early Spinal Cord",
+  "C" = "Spinal Cord",
+  "D" = "Presomitic Mesoderm",
+  "E" = "Paraxial Mesoderm",
+  "F" = "Sclerotome",
+  "G" = "Endothelium",
+  "H" = "Endoderm"
+)
+clustnames <- factor(clustnames, levels = clustnames)
+
+umap <- as.data.frame(reducedDim(single, "UMAP"))
+umap <- data.frame(
+  x = umap[[1]],
+  y = umap[[2]],
+  clust = clustnames[single$clusters$cluster]
+)
+
+cluster_colours <- scale_colour_manual(
+  values = metadata(single$clusters)$colours,
+  # values = attr(single$cluster$louvain, "colours"),
+  name = "Cluster",
+  labels = function(x){gsub(" ", "\n", x)},
+  guide = guide_legend(override.aes = list(size = 2),
+                       byrow = TRUE)
+)
+
+cluster_fill <- scale_fill_manual(
+  values = metadata(single$clusters)$colours,
+  name = "Cluster",
+  labels = function(x){gsub(" ", "\n", x)},
+  guide = guide_legend(byrow = TRUE)
+)
+
+ggplot(umap, aes(x, y)) +
+  geom_point(aes(colour = clust), size = 0.5) +
+  scale_x_continuous(breaks = NULL, name = "UMAP 1") +
+  scale_y_continuous(breaks = NULL, name = "UMAP 2") +
+  cluster_colours +
+  guides(colour = guide_legend(override.aes = list(size = 2), 
+                               byrow = TRUE)) +
+  coord_equal() +
+  theme(aspect.ratio = NULL)
+```
+
+### Sample composition
+
+```{r}
+single <- single[, single$batch != "KOs"]
+
+df <- table(
+  single$clusters$cluster,
+  interaction(single$sample, single$batch, drop = TRUE)
+)
+df <- ref_comp <- apply(df, 2, function(x){x/sum(x)})
+df <- reshape2::melt(df)
+
+
+df$cluster <- clustnames[as.character(df$Var1)]
+samp <- data.table::tstrsplit(df$Var2, "\\.")
+df$time <- factor(substr(samp[[1]], 1, pmin(nchar(samp[[1]]), 4)),
+                  levels = c("72h", "80h", "88h", "96h", "120h"))
+df$batch <- dplyr::case_when(
+  samp[[2]] == "pilot" ~ "Pilot",
+  samp[[1]] == "120h (-M)" ~ "-M",
+  samp[[1]] == "120h (+M)" ~ "+M",
+  TRUE ~ ""
+)
+
+prettylab <- function(x) {
+  ifelse(x < 0.05, "", percent(x, accuracy = 1))
+}
+
+ggplot(df, aes(value, batch)) +
+  geom_col(aes(fill = cluster), width = 0.8) +
+  geom_text(aes(label = prettylab(value), group = cluster),
+            position = position_stack(vjust = 0.5),
+            alpha = 0.5) +
+  cluster_fill +
+  scale_x_continuous(expand = c(0, 0), name = "Proportion",
+                     breaks = seq(0, 1, by = 0.2)) +
+  scale_y_discrete(name = NULL,
+                   breaks = function(x){ifelse(nchar(x) == 0, NA, x)}) +
+  facet_grid(time ~ ., scales = "free_y", space = "free_y", switch = "y") +
+  theme(aspect.ratio = NULL,
+        strip.placement = "outside",
+        strip.text.y.left = element_text(angle = 0))
+```
+
+## Data wrangling
+
+### Pseudobulk
+
+We create a pseudobulk representation of the single cell ATAC-seq data by summing over all cells in a cluster.
+
+```{r}
+group_id <- single$clusters$cluster
+groups <- sort(unique(group_id))
+
+design <- model.matrix(~ 0 + group_id)
+colnames(design) <- gsub("^group_id", "", colnames(design))
+dkeep <- colSums(design) > 100
+design <- design[, dkeep]
+
+pseudobulk <- assay(single) %*% design
+
+samples <- interaction(single$sample, single$batch)
+design <- model.matrix(~ 0 + samples)
+design <- design[, colSums(design) > 0]
+colnames(design) <- gsub("^samples", "", colnames(design))
+
+samples <- assay(single) %*% design
+```
+
+## Count bulk
+
+```{r}
+feats <- rowRanges(single)
+
+bulk <- bulk[, bulk$cell_line == "NIBPL EA18.1"]
+
+files <- bulk$tabix_file
+count <- vapply(files, function(f) {
+  
+  r <- data.table::fread(f)
+  r <- r[, GRanges(V1, IRanges(V2, V3))]
+  
+  countOverlaps(feats, r)
+}, integer(length(feats)))
+colnames(count) <- NULL
+
+bulk <- SummarizedExperiment(
+  assays = list(count = count),
+  rowRanges = feats,
+  colData = colData(bulk)
+)
+```
+
+
+
+### Normalisation
+
+```{r}
+bulknames <- lapply(lapply(strsplit(bulk$basename, "_"), head, -2), tail, -1)
+bulknames <- unlist(lapply(bulknames, paste0, collapse = "_"))
+# bulknames <- c(bulknames, colnames(extra))
+
+all_data <- as.matrix(cbind(pseudobulk, assay(bulk), samples))
+mode(all_data) <- "integer"
+all_data <- DESeqDataSetFromMatrix(
+  all_data,
+  colData = DataFrame(name = c(colnames(pseudobulk), bulknames, colnames(samples))),
+  design = ~ 1
+)
+rownames(colData(all_data)) <- colData(all_data)$name
+
+all_data <- estimateSizeFactors(all_data)
+all_data <- estimateDispersions(all_data, quiet = TRUE)
+
+# norm <- counts(all_data, normalize = TRUE)
+norm <- assay(vst(all_data))
+
+reference <- colnames(norm) %in% groups
+estimate  <- !reference
+```
+
+### Feature selection
+
+## Prediction
+
+```{r}
+ref <- norm[, reference]
+ica <- icafast(ref, nc = sum(reference))
+
+x <- crossprod(ica$S, norm[, estimate])
+x <- crossprod(ica$W, x)
+x <- pmax(x, 0)
+coefs <- apply(x, 2, function(x){x / sum(x)})
+rownames(coefs) <- groups[dkeep]
+```
+
+## Results
+
+### NIBPL
+
+```{r}
+df <- coefs[, bulknames]
+# df <- cbind(df, ref = ref_comp[,7])
+
+df <- reshape2::melt(df)
+
+df$cluster <- clustnames[as.character(df$Var1)]
+i <- match(df$Var2, bulknames)
+
+df$treat <- bulk$treatment[i]
+# df$treat[is.na(df$treat)] <- c("Single Cells")
+df$treat <- factor(df$treat, c("NT", "dTAG @ 96h", "dTAG @ 72h", "dTAG @ 48h"))
+levels(df$treat) <- c("NT", "96h", "72h", "48h")
+
+df$rep <- bulk$rep[i]
+# df$time <- bulk$time[i]
+# df$time <- factor(df$time, c("72h", "96h", "120h"))
+df <- df[bulk$collection[i] == "Medium", ]
+
+ggplot(df, aes(value, factor(rep))) +
+  geom_col(aes(fill = cluster), width = 0.8) +
+  geom_text(aes(label = prettylab(value), group = cluster),
+            position = position_stack(vjust = 0.5),
+            alpha = 0.5) +
+  cluster_fill +
+  scale_y_discrete(breaks = 2:1, name = NULL) +
+  scale_x_continuous(expand = c(0,0), name = "Proportion") +
+  facet_nested(treat ~ ., nest_line = TRUE,
+               scales = "free_y", space = "free_y", switch = "y",
+               strip = strip_nested(size = "variable")) +
+  theme(aspect.ratio = NULL,
+        strip.placement = "outside",
+        strip.text.y.left = element_text(angle = 0)) +
+  ggtitle("NIBPL-dTAG")
+```
+
+
+```{r}
+bulk <- DESeqDataSet(bulk, ~ treatment + time)
+bulk <- estimateSizeFactors(bulk)
+bulk <- estimateDispersions(bulk)
+
+norm <- assay(vst(bulk))
+
+pca <- prcomp(t(norm))
+
+varexp <- pca$sdev^2 / sum(pca$sdev^2)
+
+df <- data.frame(
+  pc1 = pca$x[, 1],
+  pc2 = pca$x[, 2],
+  treat = bulk$treatment,
+  time  = bulk$time
+)
+
+ggplot(df, aes(pc1, pc2, shape = time, colour = treat)) +
+  geom_point()
+```
+
+
+
+## References
+
+<div id="refs"></div>
+
+## Session Info
+
+<p>
+  <a class="btn btn-primary" data-toggle="collapse" href="#sinfo" role="button" aria-expanded="false" aria-controls="sinfo">
+    View
+  </a>
+</p>
+<div class="collapse" id="sinfo">
+  <div class="card card-body">
+
+```{r session_info, include=TRUE, echo=FALSE, results = "asis"}
+pkgs <- loadedNamespaces()
+libTvdB::format_sessioninfo_html(pkgs)
+```
+
+  </div>
+</div>
